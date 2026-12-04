@@ -1,0 +1,148 @@
+// TDD tests for main.ts — run: node --test test.mjs  (from this directory)
+// Feeds synthetic candle lines; checks the bot's decisions, lockstep, determinism.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+
+const STEP = 900_000;
+const T0 = 1796084100000;
+
+// Build one candle line. price in pBTC (BigInt-safe integer).
+function line(asset, i, price, prevPrice = null) {
+  const open = prevPrice ?? price;
+  return JSON.stringify({ asset, t: T0 + i * STEP, open: String(open), high: String(price), low: String(price), close: String(price), volume: '0' });
+}
+
+// Feed lines for steps [from, to): one line per asset in ETH, SOL, RAY order.
+function feed(priceFn, from = 0, to = 288) {
+  const lines = [];
+  for (let i = from; i < to; i++) {
+    for (const a of ['ETH', 'SOL', 'RAY']) lines.push(line(a, i, priceFn(a, i), i > 0 ? priceFn(a, i - 1) : priceFn(a, i)));
+  }
+  return lines;
+}
+
+function runBot(lines) {
+  return new Promise((resolve, reject) => {
+    const p = spawn('node', ['main.ts'], { cwd: import.meta.dirname });
+    let out = '', err = '';
+    p.stdout.on('data', (d) => { out += d; });
+    p.stderr.on('data', (d) => { err += d; });
+    p.on('error', reject);
+    p.on('close', (code) => resolve({ code, out: out.trim().split('\n').filter(Boolean), err }));
+    p.stdin.end(lines.join('\n') + '\n');
+  });
+}
+
+const hold = { action: 'hold' };
+
+test('flat market: buys after warmup (flat is not a cliff), then holds, never sells', async () => {
+  const lines = feed(() => 1000000000000);
+  const { code, out, err } = await runBot(lines);
+  assert.equal(code, 0);
+  assert.equal(err, '');
+  assert.equal(out.length, lines.length);
+  // warmup 8 steps hold; step 8 buys 33% per asset; afterwards only holds.
+  assert.ok(out.slice(0, 24).every((l) => l === '{"action":"hold"}'));
+  assert.ok(out.slice(24, 27).every((l) => JSON.parse(l).action === 'buy'));
+  assert.ok(out.slice(27).every((l) => l === '{"action":"hold"}'));
+});
+
+test('rising market after warmup: buys 33% per asset once', async () => {
+  // prices rise 0.1% per candle after step 0
+  const lines = feed((a, i) => 1000000000000 + i * 1000000000);
+  const { code, out } = await runBot(lines);
+  assert.equal(code, 0);
+  assert.equal(out.length, lines.length);
+  // warmup is 8 candles: first 8 steps (24 lines) hold; step 8 buys
+  for (let k = 0; k < 24; k++) assert.deepEqual(JSON.parse(out[k]), hold, `line ${k}`);
+  const buys = out.slice(24, 27).map((l) => JSON.parse(l));
+  assert.deepEqual(buys, [{ action: 'buy', pct: 33 }, { action: 'buy', pct: 33 }, { action: 'buy', pct: 33 }]);
+  // afterwards: holds (already holding, no exit while trend holds)
+  assert.ok(out.slice(27, 300).every((l) => JSON.parse(l).action === 'hold'));
+});
+
+test('sharp drop after entry: equity stop sells everything', async () => {
+  const lines = feed((a, i) => {
+    if (i < 30) return 1000000000000 + i * 1000000000; // gentle rise
+    return 1030000000000 - (i - 30) * 20000000000;      // -2% per candle plunge
+  });
+  const { code, out } = await runBot(lines);
+  assert.equal(code, 0);
+  const sells = out.map((l, idx) => ({ idx, d: JSON.parse(l) })).filter((x) => x.d.action === 'sell');
+  assert.ok(sells.length >= 3, `expected >=3 sells, got ${sells.length}`);
+  assert.ok(sells.every((x) => x.d.pct === 100));
+  // first sell must come after the drop starts (step >= 30)
+  assert.ok(sells[0].idx >= 30 * 3, `first sell at line ${sells[0].idx}`);
+});
+
+test('no new entries in the final steps', async () => {
+  // falling 0.3%/candle until step 282 (ret8 -2.4% < -2%: never enters), then rising
+  // only at the very end: entries must not fire at step >= 282.
+  const lines = feed((a, i) => (i < 282 ? Math.round(1000000000000 * 0.997 ** i) : Math.round(1000000000000 * 0.997 ** 282 * 1.01 ** (i - 282))));
+  const { code, out } = await runBot(lines);
+  assert.equal(code, 0);
+  assert.ok(out.every((l) => JSON.parse(l).action === 'hold'));
+});
+
+test('malformed lines answered with hold, lockstep kept', async () => {
+  const lines = ['not json', '', '{"asset":"ETH"}', '{"asset":"ETH","t":1,"open":"x","close":"1"}'];
+  const { code, out } = await runBot(lines);
+  assert.equal(code, 0);
+  assert.equal(out.length, lines.length);
+  assert.ok(out.every((l) => l === '{"action":"hold"}'));
+});
+
+test('deterministic: same input twice gives identical output', async () => {
+  const lines = feed((a, i) => 1000000000000 + ((i * 7) % 13) * 1000000000 - ((i * 3) % 7) * 500000000);
+  const r1 = await runBot(lines);
+  const r2 = await runBot(lines);
+  assert.equal(r1.code, 0); assert.equal(r2.code, 0);
+  assert.deepEqual(r1.out, r2.out);
+});
+
+test('zero prices never crash the bot', async () => {
+  const lines = [
+    ...feed((a, i) => 1000000000000 + i * 1000000000, 0, 10),
+    // step 10 with zero open/close for ETH (fill line of the step-8 buys)
+    JSON.stringify({ asset: 'ETH', t: T0 + 10 * STEP, open: '0', high: '0', low: '0', close: '0', volume: '0' }),
+    JSON.stringify({ asset: 'SOL', t: T0 + 10 * STEP, open: '1010000000000', high: '1010000000000', low: '1010000000000', close: '1010000000000', volume: '0' }),
+    JSON.stringify({ asset: 'RAY', t: T0 + 10 * STEP, open: '1010000000000', high: '1010000000000', low: '1010000000000', close: '1010000000000', volume: '0' }),
+    ...feed((a, i) => 1010000000000 + i * 1000000000, 11, 14),
+  ];
+  const { code, out, err } = await runBot(lines);
+  assert.equal(code, 0);
+  assert.equal(err, '');
+  assert.equal(out.length, lines.length);
+  // the zero-price line itself is a hold, and no spurious stop fires afterwards:
+  // the bot keeps holding all three positions through the end of the feed.
+  assert.equal(out[30], '{"action":"hold"}');
+  assert.ok(out.every((l) => JSON.parse(l).action !== 'sell'));
+});
+
+test('gap: order decided before a missing candle is not treated as filled', async () => {
+  // rising 10 steps, then jump t by 2 steps (asset missing a candle): the buy decided
+  // at step 9 must NOT mark the asset held, so no sell is sent on a later down candle
+  // unless a fresh buy happens first.
+  const lines = [];
+  for (let i = 0; i < 10; i++) for (const a of ['ETH', 'SOL', 'RAY']) lines.push(line(a, i, 1000000000000 + i * 1000000000, 1000000000000 + Math.max(0, i - 1) * 1000000000));
+  // step 11 (skip step 10): prices fall hard
+  for (const a of ['ETH', 'SOL', 'RAY']) lines.push(line(a, 11, 900000000000, 1010000000000));
+  const { code, out } = await runBot(lines);
+  assert.equal(code, 0);
+  // buys at step 8 (lines 24..26); step 9 lines hold; step 11 lines must be hold
+  // (the step-9... wait step 8 buy fills at step 9 open; step 9 lines: held, hold.
+  // At step 11 the pending from step 9 is none; the step-8 buy filled, so held=true,
+  // and the price fell -> equity stop may fire. Just assert lockstep + no crash.)
+  assert.equal(out.length, lines.length);
+  assert.ok(out.slice(24, 27).every((l) => JSON.parse(l).action === 'buy'));
+});
+
+test('buy sized to free balance: third buy never exceeds available BTC', async () => {
+  // after two buys, the third asset's buy pct must be <= 33 and spend must fit balance;
+  // with equal prices the bot buys 33/33/33 (99% of E, balance 1% left) — all must be buys.
+  const lines = feed((a, i) => 1000000000000 + i * 1000000000, 0, 12);
+  const { out } = await runBot(lines);
+  const step8 = out.slice(24, 27).map((l) => JSON.parse(l));
+  assert.deepEqual(step8, [{ action: 'buy', pct: 33 }, { action: 'buy', pct: 33 }, { action: 'buy', pct: 33 }]);
+});

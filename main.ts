@@ -7,9 +7,11 @@
 //     most ~99% of holdings and the bot is invested while the medium-term drift is up.
 //   * Portfolio equity stop: if total holdings fall 3% below their running peak, sell
 //     every held asset on that step (whole positions), re-arm the peak at the new level,
-//     then wait 24 steps (6h) and only re-enter an asset on a confirmed 12h recovery
-//     (close above its 48-candle average AND 48-candle return above +0.5%). At most
-//     two stops per run; after the second the bot stays in BTC.
+//     then wait 24 steps (6h) and only re-enter an asset on a confirmed recovery —
+//     close above its 48-candle average AND 24-candle return above +0.2%. The 24-candle
+//     window (v2: was 48 candles at +0.5%) catches V-shaped recoveries while the
+//     48-candle average still filters dead-cat bounces. At most three stops
+//     per run; after the third the bot stays in BTC.
 //   * No new entries in the final steps (an order decided on the last step never fills).
 //
 // Everything is exact integer arithmetic (BigInt, pBTC). No floats touch a price:
@@ -41,10 +43,10 @@ const STOP_NUM = 97n; // equity stop: E < peak * 97/100
 const STOP_DEN = 100n;
 const COOLDOWN_STEPS = 24; // 6h after a stop before any re-entry
 const RE_SMA_N = 48; // re-entry: close above the 48-candle average ...
-const RE_K = 48; // ... and the 48-candle return above +0.5%
-const RE_RET_NUM = 5n;
+const RE_K = 24; // ... and the 24-candle return above +0.2% (v2: was 48 / +0.5%)
+const RE_RET_NUM = 2n;
 const RE_RET_DEN = 1000n;
-const MAX_STOPS = 2;
+const MAX_STOPS = 3; // at most three stops per run (see the cap note below)
 const ENTRY_CUTOFF_STEP = 282; // no new entries once the step index reaches this
 const MIN_TRADE_PCT = 20;
 
@@ -212,13 +214,15 @@ function decide(line) {
   if (a.closes.length <= WARMUP) return HOLD;
 
   if (stopped) {
-    // Re-entry after a stop: only after the cooldown, only on a confirmed 12h
-    // recovery, and only while the stop budget lasts.
-    if (nStops > MAX_STOPS) return HOLD;
+    // Re-entry after a stop: only after the cooldown, only on a confirmed recovery,
+    // and only while the stop budget lasts. NOTE: this must be >=, not >: with >,
+    // a bot with nStops == MAX_STOPS would re-enter once more and fire a
+    // (MAX_STOPS+1)th stop. The cap is exact: no re-entry once MAX_STOPS stops fired.
+    if (nStops >= MAX_STOPS) return HOLD;
     if (t < cooldownUntilT) return HOLD;
     if (a.closes.length <= Math.max(RE_SMA_N, RE_K)) return HOLD;
     const c48 = a.closes[a.closes.length - RE_K - 1];
-    // ret48 > +0.5%  <=>  (k - c48) * 1000 > c48 * 5
+    // ret24 > +0.2%  <=>  (k - c48) * 1000 > c48 * 2
     if ((k - c48) * RE_RET_DEN <= c48 * RE_RET_NUM) return HOLD;
     if (!aboveSma(a.closes, RE_SMA_N, k)) return HOLD;
   } else {

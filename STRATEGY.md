@@ -46,11 +46,27 @@ balance, so a buy is never rejected for insufficient funds.
 3% below peak, it sells **every** held asset on that step, whole positions. The
 peak then re-arms at the new level, so the stop cannot re-fire on the same
 drawdown. After a stop the bot waits 24 steps (6h) and re-enters an asset only
-on a confirmed 12-hour recovery — close above its 48-candle average **and**
-48-candle return above +0.5%. At most two stops per run; after the second the
-bot stays in BTC. No per-asset exit gates: tested variants with SMA-break and
+on a confirmed recovery — close above its 48-candle average **and**
+24-candle return above +0.2% (v2: was 48-candle return above +0.5%; the
+shorter window catches V-shaped recoveries while the 48-candle average still
+filters dead-cat bounces). At most three stops per run; after the third the
+bot stays in BTC. The cap is exact (`nStops >= MAX_STOPS`, MAX_STOPS = 3):
+a bug-hunter audit (2026-12-05) caught that the original `>` comparison let a
+4th stop fire, and a 4-cycle probe test now pins the count at exactly 9 sells.
+The number 3 is the tested value — the sweep compared effective caps of 2, 3,
+4 and 100 stops, and 3 won on suite mean and worst case (see v2 note below);
+the fix preserved the tested behaviour exactly, it did not change the cap. No per-asset exit gates: tested variants with SMA-break and
 ret24 exits all scored worse (whipsaw), on the practice window and on mirrored
 windows.
+
+One quirk, measured and kept on purpose (reverse-review R2): the stop is
+evaluated line by line, and the peak re-arms once the trigger step is over —
+so an asset whose line is processed *before* the threshold is crossed on the
+trigger step (ETH is first in line order each step) keeps its position through
+the crash and rides the recovery. Forcing it out a step later (tested as
+`stop_lag=2`) scores WORSE on the suite (mean 0.9916 vs 0.9963, worst 0.8231
+vs 0.8987, chop 0.8231 vs 0.9067): the straggler is a free partial hedge, not
+a bug. Do not "fix" it.
 
 **End-of-window discipline.** No new entries once the step index reaches 282:
 an order decided on the last step never fills, and a late entry pays fees for
@@ -116,3 +132,30 @@ window could be — the final window (Dec 11–14) is unseen future data:
 Score = final BTC × (1 − worst drawdown), in pBTC: this bot 1,059,312,858,943;
 momentum 620,892,344,722. The bot beats momentum by +70.6% on score while
 making only 3 trades.
+
+## v2 (2026-12-05 revision — re-entry only, first entry and stop untouched)
+
+Two constants changed after a 14-regime sweep (practice + halves + mirror +
+late/mid plunges + flash crash + grind + chop + uptrend-dip + late plunge +
+two/three plunges + sawtooth + 30-seed block bootstrap):
+
+- `RE_K`: 48 → 24 candles (re-entry return window).
+- `RE_RET`: +0.5% → +0.2% (re-entry return threshold).
+
+12-scenario suite: mean **0.9963** (v1 0.9865, +0.0098), worst **0.8987**
+(v1 0.8501, +0.0486). Practice **unchanged at 1.0593** (the stop never fires
+there, so re-entry cannot matter). Flash crash 0.867→0.899, chop 0.850→0.907,
+two plunges 1.012→1.045, three plunges 0.905→0.946. Only regressions: grind
+−0.004, sawtooth −0.014. Rejected by measurement: warmup 0/2/4 (all worse),
+eq_stop 2.5/3.5/4%, effective stop caps of 2/4/100 (a 4th stop wins three
+plunges but loses the sawtooth by more; a 2-stop cap costs the two-plunge
+regime), cooldown 6/12/48, smaller re-entry size, partial
+stops (mirror collapses to 0.85), entry floor 0/+0.2%/+0.5% (mixed).
+The stop-straggler quirk above was also tested as a fix (`stop_lag=2`) and
+rejected: it scores worse on the suite.
+Note on the sweep labels: the sweep ran against a `>` cap comparison, so its
+numeric labels were off by one (label "2" was really 3 effective stops, "3"
+was 4, "99" was 100). The chosen effective cap was 3; after the audit fix
+the code now says `MAX_STOPS = 3` with `>=`, so the tested behaviour and the
+label finally agree, and the suite re-run confirms identical numbers
+(mean 0.9963, worst 0.8987, practice 1.0593).

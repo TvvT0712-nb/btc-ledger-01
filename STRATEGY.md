@@ -36,9 +36,14 @@ strategy code:
 
 **Core holding.** After a short warmup (8 candles) the bot buys each asset once,
 33% of total holdings each (99% invested at most), provided the 8-candle return
-is not a cliff (above −2%). The warmup is minimal confirmation, not a timing
-call: it exists so the bot never buys blind on the first lines, and so a market
-that opens in free-fall is not bought into. Buys are sized against the free BTC
+is positive (close above the close 8 candles ago). The warmup is minimal
+confirmation, not a timing call: it exists so the bot never buys blind on the
+first lines, and so a market that opens in free-fall is not bought into. (v3:
+was "not a cliff", ret8 > −2%. Buying into a falling asset paid fees to ride
+the dip down; waiting for the turn dodges RAY's opening dip on practice — RAY's
+ret8 first turns positive at step 32 — and improves every fresh regime in the
+holdout suite. A perfectly flat market never enters now, which is correct:
+buying a flat asset only pays fees.) Buys are sized against the free BTC
 balance, so a buy is never rejected for insufficient funds.
 
 **Portfolio equity stop (the only exit).** The bot tracks total holdings E
@@ -125,13 +130,17 @@ window could be — the final window (Dec 11–14) is unseen future data:
 
 | Bot | Score | Final BTC | Worst DD | Trades | Fees |
 | --- | --- | --- | --- | --- | --- |
-| This bot | **1.0593** | 1.0860 | 2.46% | 3 | 0.0062 |
+| This bot (v3) | **1.0615** | 1.0883 | 2.46% | 3 | 0.0062 |
+| This bot (v2) | 1.0593 | 1.0860 | 2.46% | 3 | 0.0062 |
 | House momentum | 0.6209 | 0.7880 | 21.20% | 440 | 0.2324 |
 | Hold | 1.0000 | 1.0000 | 0.00% | 0 | 0.0000 |
 
-Score = final BTC × (1 − worst drawdown), in pBTC: this bot 1,059,312,858,943;
-momentum 620,892,344,722. The bot beats momentum by +70.6% on score while
-making only 3 trades.
+Score = final BTC × (1 − worst drawdown), in pBTC: v3 1,061,537,264,439
+(grade-local on commit 8a0c3f8, L1 reproduced: true); v2 1,059,312,858,943;
+momentum 620,892,344,722. v3 beats v2 by +0.0022 on score, all of it from final
+BTC (+0.0023) — RAY enters at step 32 instead of riding its opening dip;
+drawdown is unchanged (2.4604% vs 2.4607%). The bot beats momentum by +71.0%
+on score while making only 3 trades.
 
 ## v2 (2026-12-05 revision — re-entry only, first entry and stop untouched)
 
@@ -158,4 +167,53 @@ numeric labels were off by one (label "2" was really 3 effective stops, "3"
 was 4, "99" was 100). The chosen effective cap was 3; after the audit fix
 the code now says `MAX_STOPS = 3` with `>=`, so the tested behaviour and the
 label finally agree, and the suite re-run confirms identical numbers
-(mean 0.9963, worst 0.8987, practice 1.0593).
+(mean 0.9963, worst 0.8987, practice 1.0593, bootMean 1.0646, bootMin 0.9971).
+
+## v3 (2026-12-05 revision — first entry only: ret8 must be positive)
+
+One constant changed: the first-entry floor goes from ret8 > −2% to **ret8 > 0**
+(close above the close 8 candles ago). Everything else — warmup 8, 33% size,
+3% equity stop, 24-step cooldown, re-entry SMA48 + ret24 > +0.2%, 3-stop cap —
+is untouched. The decision was driven by a fresh holdout, not by the practice
+number alone:
+
+- **Practice 1.0593 → 1.0615** (+0.0022): RAY waits until step 32 instead of
+  buying into its opening dip (−1.94% at step 17); ETH/SOL still enter at step 8.
+- **Fresh-regime holdout (6 new transforms: −10% flash, ±2% sine period 16/36,
+  −0.12%/candle grind, single −8% plunge, four −5% plunges): mean 0.9243 →
+  0.9591 (+0.035), min 0.8171 → 0.8439 (+0.027).** The filter dodges entries
+  into falling markets in every fresh regime, not just on practice.
+- **Bootstrap out-of-sample (seeds 30–59): mean 1.0580 (v2 1.0575), min 1.0005
+  (v2 1.0004), p10 1.0076 (v2 1.0070)** — the gain replicates on fresh resamples.
+  In-sample bootstrap (seeds 0–29): mean 1.0654, min 0.9967.
+- 12-scenario suite: mean 0.9965 (v2 0.9963), worst 0.9009 (v2 0.8987, flash);
+  three-plunge 0.9459, sawtooth 0.9071 (v2 0.8908).
+- Honest caveat: the second-half split regresses (H2 1.0469 vs 1.0543) — in H2
+  the wait costs a little early drift when the dip is shallow and brief. The
+  aggregate evidence (holdout + both bootstrap ranges) outweighs one split.
+
+Rejected by measurement (one-at-a-time from v2, same suite + holdout):
+- **warmup 6** (full 1.0616, suite mean/worst better) — REJECTED: its edge does
+  not replicate. On fresh bootstrap seeds 30–59 its min collapses to 0.9841
+  (v2 1.0004); seed 30 alone costs −0.0229. Entering two candles earlier is
+  timing luck on the practice opening, not a rule.
+- **warmup 6 + floor 0** — full falls to 1.0574 and bootMin to 0.9650: the two
+  changes interact badly. Never combine.
+- **warmup 10/12** — suite mean collapses to 0.977/0.976, worst 0.82.
+- **floor +0.2%/+0.5%** — full back to ~1.0595, holdout mean 0.952 (below
+  floor 0's 0.959); stricter is not better, zero is the point.
+- **re_sma 48 → 24** (with floor 0) — worst12 +0.006 and three-plunge +0.011,
+  but holdout min −0.0155: the faster re-entry churns fresh choppy regimes.
+  Rejected; SMA48 stays.
+- **max_stops 4** — three-plunge +0.033 but sawtooth −0.015 and worst14 falls;
+  **max_stops 2** — much worse everywhere. Cap stays 3.
+- **re_k 12/18/36, re_ret 0.0/0.1%/0.4%, cooldown 12/18/36, eq_stop 2.5%/3.5%**
+  — all worse on mean or worst (eq_stop 2.5% fires on practice itself: 1.0312).
+
+Tests: 12/12 pass (11 existing, updated for the new entry rule, + 1 new
+discriminating v3 test: falling-then-rising open buys at step 24, the first
+step with ret8 > 0, and nothing before). The flat-market test now expects no
+entry at all (ret8 = 0 is not positive); the v2 re-entry test uses a rising
+open so its first entry still lands at step 8. Port check: main.ts is
+decision-identical to the Python replica (entry_floor=0.0) on the practice,
+flash and chop feeds, 864/864 lines each.

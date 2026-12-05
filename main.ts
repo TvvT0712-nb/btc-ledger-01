@@ -2,9 +2,13 @@
 //
 // Strategy (see STRATEGY.md for the full reasoning):
 //   * Enter each asset once, near the start, after a short warmup (8 candles) and only
-//     when the 8-candle return is not a cliff (ret8 > -2%). Size 33% of total holdings
-//     per asset, capped by the free BTC balance, so the three assets together hold at
-//     most ~99% of holdings and the bot is invested while the medium-term drift is up.
+//     when the 8-candle return is positive (ret8 > 0): the medium-term drift must
+//     already be up. (v3: was "not a cliff", ret8 > -2%. Buying into a falling asset
+//     paid fees to ride the dip down; waiting for the turn dodges RAY's opening dip
+//     on practice — RAY's ret8 first turns positive at step 32 — and improves every
+//     fresh regime in the holdout suite.) Size 33% of total holdings per asset,
+//     capped by the free BTC balance, so the three assets together hold at most
+//     ~99% of holdings and the bot is invested while the medium-term drift is up.
 //   * Portfolio equity stop: if total holdings fall 3% below their running peak, sell
 //     every held asset on that step (whole positions), re-arm the peak at the new level,
 //     then wait 24 steps (6h) and only re-enter an asset on a confirmed recovery —
@@ -37,8 +41,6 @@ const SCALE = 1_000_000_000_000n; // pBTC per BTC, and 10^-12 units per whole un
 // bootstrapped scenarios; see STRATEGY.md).
 const WARMUP = 8; // candles of history before the first entry
 const SIZE_PCT = 33; // buy size, percent of total holdings, per asset
-const ENTRY_RET_FLOOR_NUM = -2n; // 8-candle return must beat -2%: ret8 > -2/100
-const ENTRY_RET_FLOOR_DEN = 100n;
 const STOP_NUM = 97n; // equity stop: E < peak * 97/100
 const STOP_DEN = 100n;
 const COOLDOWN_STEPS = 24; // 6h after a stop before any re-entry
@@ -226,10 +228,11 @@ function decide(line) {
     if ((k - c48) * RE_RET_DEN <= c48 * RE_RET_NUM) return HOLD;
     if (!aboveSma(a.closes, RE_SMA_N, k)) return HOLD;
   } else {
-    // First entry: minimal confirmation — the 8-candle return must not be a cliff.
-    // ret8 > -2%  <=>  (k - c8) * 100 > c8 * (-2)
+    // First entry: the 8-candle return must be positive — close above the close
+    // 8 candles ago. (v3: was ret8 > -2%. A flat market never enters now: buying
+    // a flat asset only pays fees, so holding scores better there too.)
     const c8 = a.closes[a.closes.length - WARMUP - 1];
-    if ((k - c8) * ENTRY_RET_FLOOR_DEN <= c8 * ENTRY_RET_FLOOR_NUM) return HOLD;
+    if (k <= c8) return HOLD;
   }
 
   const pct = buyPct();

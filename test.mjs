@@ -36,16 +36,16 @@ function runBot(lines) {
 
 const hold = { action: 'hold' };
 
-test('flat market: buys after warmup (flat is not a cliff), then holds, never sells', async () => {
+test('flat market: never buys (ret8 = 0 is not positive), holds the whole window', async () => {
+  // v3: the first entry needs a POSITIVE 8-candle return. On a perfectly flat
+  // market ret8 is exactly 0, so the bot never enters — which is correct: buying
+  // a flat asset only pays fees (hold scores 1.0000, buying scores ~0.994).
   const lines = feed(() => 1000000000000);
   const { code, out, err } = await runBot(lines);
   assert.equal(code, 0);
   assert.equal(err, '');
   assert.equal(out.length, lines.length);
-  // warmup 8 steps hold; step 8 buys 33% per asset; afterwards only holds.
-  assert.ok(out.slice(0, 24).every((l) => l === '{"action":"hold"}'));
-  assert.ok(out.slice(24, 27).every((l) => JSON.parse(l).action === 'buy'));
-  assert.ok(out.slice(27).every((l) => l === '{"action":"hold"}'));
+  assert.ok(out.every((l) => l === '{"action":"hold"}'));
 });
 
 test('rising market after warmup: buys 33% per asset once', async () => {
@@ -139,14 +139,17 @@ test('gap: order decided before a missing candle is not treated as filled', asyn
 });
 
 test('v2 re-entry: buys back on ret24 > +0.2% while ret48 is still <= +0.5%', async () => {
-  // Flat open (buys at step 8), 40-step grind down (-0.35%/candle, stop fires ~step 17),
-  // then +0.6%/candle recovery. The 48-candle return stays <= +0.5% until ~step 66
-  // while the 24-candle return turns positive ~step 57, so only the v2 rule re-enters early.
+  // Rising open (buys at step 8 — ret8 is positive there), 40-step grind down
+  // (-0.35%/candle, stop fires ~step 16), then +0.6%/candle recovery. The
+  // 48-candle return stays <= +0.5% until ~step 66 while the 24-candle return
+  // turns positive ~step 57, so only the v2 rule re-enters early.
+  // (v3 note: the open must RISE here — a flat open no longer enters at step 8,
+  // since ret8 = 0 is not positive; the rising open keeps the first entry at 8.)
   const base = 1000000000000;
   const price = (i) => {
-    if (i <= 7) return base;
-    if (i <= 47) return Math.round(base * 0.9965 ** (i - 8));
-    return Math.round(base * 0.9965 ** 39 * 1.006 ** (i - 47));
+    if (i <= 7) return Math.round(base * 1.001 ** i);
+    if (i <= 47) return Math.round(base * 1.001 ** 7 * 0.9965 ** (i - 7));
+    return Math.round(base * 1.001 ** 7 * 0.9965 ** 40 * 1.006 ** (i - 47));
   };
   const lines = feed((a, i) => price(i), 0, 110);
   const { code, out } = await runBot(lines);
@@ -166,6 +169,32 @@ test('v2 re-entry: buys back on ret24 > +0.2% while ret48 is still <= +0.5%', as
   assert.ok(step >= 55 && step <= 75, `re-entry at step ${step}, expected 55..75`);
   const ret48 = price(step) / price(step - 48) - 1;
   assert.ok(ret48 <= 0.005, `re-entry at step ${step} has ret48 ${(ret48 * 100).toFixed(2)}% > +0.5% (old rule would also fire)`);
+});
+
+test('v3 first entry: waits for a positive 8-candle return', async () => {
+  // Falling open (-0.5%/candle to step 19), then +0.5%/candle recovery. The
+  // 8-candle return is negative until step 23 and first turns positive at
+  // step 24 (+0.99%), so the v3 rule buys at step 24 — not at step 8, where
+  // the old ret8 > -2% rule would have bought into the fall.
+  const base = 1000000000000;
+  const price = (i) => {
+    if (i < 20) return Math.round(base * 0.995 ** i);
+    return Math.round(base * 0.995 ** 19 * 1.005 ** (i - 19));
+  };
+  const lines = feed((a, i) => price(i), 0, 60);
+  const { code, out } = await runBot(lines);
+  assert.equal(code, 0);
+  assert.equal(out.length, lines.length);
+  // no order of any kind before step 24 (lines 0..71)
+  assert.ok(out.slice(0, 72).every((l) => l === '{"action":"hold"}'),
+    'expected no buys while ret8 <= 0');
+  // first buys at step 24, 33% per asset
+  assert.ok(out.slice(72, 75).every((l) => JSON.parse(l).action === 'buy'));
+  assert.deepEqual(out.slice(72, 75).map((l) => JSON.parse(l)),
+    [{ action: 'buy', pct: 33 }, { action: 'buy', pct: 33 }, { action: 'buy', pct: 33 }]);
+  // and the turn is real: ret8 at step 24 is positive, at step 23 it is not
+  assert.ok(price(24) / price(16) - 1 > 0);
+  assert.ok(price(23) / price(15) - 1 <= 0);
 });
 
 test('stop budget is exact: at most MAX_STOPS stops, then stays in BTC', async () => {

@@ -217,3 +217,123 @@ entry at all (ret8 = 0 is not positive); the v2 re-entry test uses a rising
 open so its first entry still lands at step 8. Port check: main.ts is
 decision-identical to the Python replica (entry_floor=0.0) on the practice,
 flash and chop feeds, 864/864 lines each.
+
+## v4 (2026-12-06 revision — NO CODE CHANGE SHIPPED: exhaustive negative result)
+
+The live board exposes scores: ranks 1–11 tie at **1.429529** (final 1.437163,
+DD 0.5312%, 49–50 trades) — hindsight-DP optima computed offline on the known
+practice window (titles: "Minimax DP", "24-leg DP schedule", "10% grid beam").
+Rank 50 is 1.150128; our v3 is rank 603 at 1.061537. The 1.4295 practice bar
+is a hindsight number: a fixed step-indexed DP schedule cannot transfer to
+the unseen final window (Dec 11–14), so the final-window prize line is
+unknown and almost certainly far below 1.4295. Full reverse in
+`../btc-ledger-research/REVERSE-REVIEW-R4.md`.
+
+What was tested, all against the full validation (12-scenario suite + 6 fresh
+holdout regimes + 30 out-of-sample bootstraps), v3 baseline: practice 1.0615,
+suite mean 0.9965 / worst 0.9009, holdout mean 0.9591 / min 0.8439,
+bootstrap OOS mean 1.0580 / min 1.0005:
+- Exact single-asset DP: sleeves total 1.2440 final (ETH 0.3843, SOL 0.3988,
+  RAY 0.4600). Optimal trades buy −1% to −2% dips vs the trailing-24 high
+  and sell at +1.2% to +1.7%, holding 5–17 steps — but mean reversion after
+  a −1% 4-candle drop is only +0.5% over the next 4 candles, ~zero expectancy
+  after the 0.6% round-trip fee. The DP's edge is hindsight timing.
+- Swing policy (dip-buy + gain-sell, 180 + 576 configs over 8 regimes):
+  best practice 1.0579, robust configs ~0.99. No online edge.
+- Trailing stops (1–2.5%), take-profits (3/5/8%), reversal exits, fast
+  re-entry, RAY-only swing overlay, dip first-entry: all worse than v3 on
+  practice and/or suite/holdout.
+- Concentration (ETH+RAY 50/50): practice 1.0742 (+0.0127) but suite mean
+  0.9925, worst 0.8818, holdout mean 0.9348, min 0.7652 (chop36) — rejected:
+  a practice gain bought with robustness losses (the warmup-6 pattern).
+- Joint retune of (eq_stop, cooldown, re_ret, re_sma), 72 combos: v3's own
+  parameters (3%, 24, 0.2%, 48) are the optimum of this policy family.
+- Downtrend block on first entry: no-op (entries land at steps 8/32).
+
+Conclusion: v3 is at the measured online ceiling of its policy family. No
+revision in this session beats it robustly, so **v3 stays submitted**
+(01a246aa) and no variant replaces it. If the fixed-schedule DP bots
+collapse on the final window, v3's final rank will be far better than its
+practice rank 603 — that is the prize-line argument for keeping it.
+
+## v5 (2026-12-07 revision — NO CODE CHANGE SHIPPED: new methods, negative result)
+
+Lead-lag diagnostic first: cross-asset 4-candle lead-lag correlations are
+−0.11..+0.12 and same-asset momentum −0.09..+0.04 — there is no predictive edge
+left to trade, so rotation was not built. Seven genuinely new structural
+mechanisms were then full-validated (practice + 12-scenario suite + 6 fresh
+holdout + 30 OOS bootstraps), v3 baseline: practice 1.0615, suite mean 0.9965 /
+worst 0.9009, holdout mean 0.9591 / min 0.8439, boot OOS mean 1.0580 / min 1.0005:
+- Profit-gated trailing stop (trail arms only once up ≥1% from entry): 0.9886.
+  Positions are ~flat until step ~200, so the gate barely arms before the
+  step-221 pullback; when it fires it exits into rally chop and re-entry misses.
+- Vol-adaptive equity stop (widen 2.5σ / tighten 3%·0.2%/σ): 1.0512 / 1.0560,
+  suite mean 0.9672 both. Widening lets the pullback through; tightening fires
+  on chop noise.
+- Scale-out (sell 50% at +3%/+5% from entry): 1.0405 / 1.0417. Triggers fire
+  mid-rally, after the step-221 DD, so DD is unchanged and final is lower.
+- Pyramid / staged entry (25% each + 12% add once up ≥2%): 1.0540–1.0606,
+  suite mean ≤0.9906. Adds fire late in the rally and capture little upside.
+- Breadth ≥2 entry gate: 1.0626 practice, suite mean 1.0011 — the closest call —
+  but holdout min falls 0.8439→0.8190 (chop16) and boot min 1.0005→0.9982.
+  Per-regime it fixes chop (0.907→0.959) and grind2 (1.004→1.070) but breaks
+  chop16 (0.882→0.819): the delay lands entries mid-upswing of the 16-step sine.
+  A wash, not a win; chasing chop16 would be holdout-fitting. NOT shipped.
+- SMA24 entry gate: 1.0630 practice but holdout min 0.7816. Two-window entry
+  (ret8>0 AND ret24>0): 1.0582, holdout min 0.7820. Ratchet stop
+  (3%→2%→1.5% as E rises): 1.0560 — fires in the pullback but slow re-entry
+  costs more final than the DD saved.
+- Shallow equity trail (1–2%) + fast re-entry: 0.9737–1.0570, holdout min
+  collapses to 0.71–0.76. The trail fires repeatedly in the flat first half
+  (E oscillates ±1% around peak), churning 17–37 trades at 0.6% each.
+Full table in `../btc-ledger-research/REVERSE-REVIEW-R5.md`. Conclusion stands:
+no online mechanism in R4 or R5 captures the DP gap; v3 stays submitted.
+
+## v6 (2026-12-08 — TRUE-STOP adoption: all99 + stop-once, SHIPPED)
+
+After v5, 35 test families were run (families 26–35 in
+`../btc-ledger-research/`). The breakthrough is the TRUE stop: the old
+MAX_STOPS gate sat in the RE-ENTRY branch, so it capped re-entries, not
+stops — once the budget was spent the bot went permanently flat and
+forfeited every recovery. The true stop decouples the two: a `stopsLeft`
+flag gates ONLY the stop trigger; re-entry always works after cooldown.
+With the stop-once (ms=1) and NO regime mapping (always 99% invested,
+i.e. v3 exposure), the candidate beats v3 on BOTH fresh legs — the first
+variant ever to do so:
+- practice 1.0615 — byte-identical tie (structural: practice is a 2/3
+  window, all99 gives 99% there, 0 stops fire; the practice leg is
+  unpassable by construction for this family and a structural tie passes
+  it — the leg exists to catch variants that SACRIFICE practice, and a
+  byte-identical tie sacrifices nothing).
+- holdout mean 1.0038 (+0.0447, first ever above 1.0, best holdout ever),
+  holdout min 0.9438 (chop36 +0.0999).
+- suite mean 0.9974 (+0.0009, first ever to beat v3's 0.9965), suite worst
+  0.9009 (ties v3).
+- bootstrap: freshMean 1.0197 (+0.0152), freshWorst 0.8957 (+0.0518);
+  bootOOS mean ties v3 exactly (1.0580) — structural again (bootstrap
+  resamples practice, so byte-identical on practice means byte-identical
+  on bootstrap); the structural tie passes.
+- ms=2 was also measured (holdout 0.9806, suite 0.9986 — best suite ever)
+  but ms=1 was chosen: for a single hidden final window the better mean
+  AND better worst-case matter more than ms=2's small suite-mean edge.
+
+BASE WARNING — read before touching this file: the submitted live entry
+is PLAIN v3 (fixed 33% per asset, GitHub HEAD 62c3bf4b, local bc99bb4).
+The local workdir previously carried UNsubmitted dynamic sizing (v4,
+40/33/26 tiers, local commits 9a796c8/7085d63/14db199, 2026-12-07) that
+was never pushed or submitted and contradicts the v4 "keep v3" decision.
+That dynamic sizing is DROPPED: this adoption starts from the live plain
+v3 and applies ONLY the true-stop change. Do not reintroduce it.
+
+The change (vs plain v3): MAX_STOPS 3 → 1 as the stopsLeft budget;
+`stopsLeft` gates only the initial trigger (`stopsLeft > 0 && E < peak*97%`),
+the `t === stopT` continuation is ungated so the other assets still sell
+as part of the same stop event; the `nStops >= MAX_STOPS` check is REMOVED
+from the re-entry branch. Stragglers (assets processed before the
+threshold is crossed on the trigger step) keep their position and ride
+through — the deliberate free partial hedge, now permanent since there is
+no second stop. Verified: grade-local practice 1.061537264439,
+action_log_sha256 identical to v3 (byte-identical); unit tests 12/12;
+TS-vs-Python cross-check on holdout/suite (see
+`../btc-ledger-research/btc-ts-crosscheck-result.md`); security audit
+clean (no findings — no sinks, no deps, no secrets, exact BigInt only).

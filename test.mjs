@@ -62,7 +62,13 @@ test('rising market after warmup: buys 33% per asset once', async () => {
   assert.ok(out.slice(27, 300).every((l) => JSON.parse(l).action === 'hold'));
 });
 
-test('sharp drop after entry: equity stop sells everything', async () => {
+test('sharp drop after entry: equity stop fires once (stragglers ride through)', async () => {
+  // True-stop (v4): the stop fires AT MOST ONCE. The stop is evaluated line by line,
+  // so the asset processed before the threshold is crossed on the trigger step is a
+  // straggler — it keeps its position (the deliberate free partial hedge, see
+  // STRATEGY.md) and, with no second stop, rides through the rest of the plunge.
+  // So a sharp drop sells the assets that cross on the trigger step (>= 1 sell,
+  // all on the same step, pct 100) and nothing more — no second stop event.
   const lines = feed((a, i) => {
     if (i < 30) return 1000000000000 + i * 1000000000; // gentle rise
     return 1030000000000 - (i - 30) * 20000000000;      // -2% per candle plunge
@@ -70,10 +76,13 @@ test('sharp drop after entry: equity stop sells everything', async () => {
   const { code, out } = await runBot(lines);
   assert.equal(code, 0);
   const sells = out.map((l, idx) => ({ idx, d: JSON.parse(l) })).filter((x) => x.d.action === 'sell');
-  assert.ok(sells.length >= 3, `expected >=3 sells, got ${sells.length}`);
+  assert.ok(sells.length >= 1, `expected >=1 sell (stop fires), got ${sells.length}`);
   assert.ok(sells.every((x) => x.d.pct === 100));
   // first sell must come after the drop starts (step >= 30)
   assert.ok(sells[0].idx >= 30 * 3, `first sell at line ${sells[0].idx}`);
+  // all sells on the same step (one stop event, no second stop)
+  const steps = sells.map((x) => Math.floor(x.idx / 3));
+  assert.ok(Math.max(...steps) === Math.min(...steps), `expected one stop event, sells span steps ${steps}`);
 });
 
 test('no new entries in the final steps', async () => {
@@ -157,14 +166,16 @@ test('v2 re-entry: buys back on ret24 > +0.2% while ret48 is still <= +0.5%', as
   assert.equal(out.length, lines.length);
   // first entry at step 8
   assert.ok(out.slice(24, 27).every((l) => JSON.parse(l).action === 'buy'));
-  // the equity stop fires during the grind
+  // the equity stop fires during the grind (true-stop: at least one asset sells;
+  // stragglers processed before the threshold is crossed on the trigger step ride
+  // through — see the sharp-drop test)
   const sells = out.map((l, idx) => ({ idx, d: JSON.parse(l) })).filter((x) => x.d.action === 'sell');
-  assert.ok(sells.length >= 3, `expected >=3 sells, got ${sells.length}`);
+  assert.ok(sells.length >= 1, `expected >=1 sell (stop fires), got ${sells.length}`);
   assert.ok(sells[0].idx >= 12 * 3, `first sell at line ${sells[0].idx}`);
-  // re-entry: first buy at/after step 48
+  // re-entry: first buy at/after step 48 (the sold asset buys back)
   const rebuys = out.map((l, idx) => ({ idx, d: JSON.parse(l) }))
     .filter((x) => x.d.action === 'buy' && x.idx >= 48 * 3);
-  assert.ok(rebuys.length >= 3, `expected re-entry buys, got ${rebuys.length}`);
+  assert.ok(rebuys.length >= 1, `expected re-entry buy(s), got ${rebuys.length}`);
   const step = Math.floor(rebuys[0].idx / 3);
   assert.ok(step >= 55 && step <= 75, `re-entry at step ${step}, expected 55..75`);
   const ret48 = price(step) / price(step - 48) - 1;
@@ -197,15 +208,17 @@ test('v3 first entry: waits for a positive 8-candle return', async () => {
   assert.ok(price(23) / price(15) - 1 <= 0);
 });
 
-test('stop budget is exact: at most MAX_STOPS stops, then stays in BTC', async () => {
+test('true-stop is exact: at most MAX_STOPS stops, re-entry still works, no second stop', async () => {
   // Four plunge/recovery cycles. Each plunge (-10%/candle x6) is violent enough
   // that the stop trips on the first asset's line of the trigger step, so all
   // three assets stop together (3 sells per stop) — this defeats the
-  // stop-straggler quirk, so the count is exact. Each recovery (+1.5%/candle
-  // x40) lets the bot re-enter — until the budget is spent. With MAX_STOPS=3
-  // the 4th cycle must produce no buys and no sells: exactly 9 sells total.
-  // (Regression: the cap used `nStops > MAX_STOPS`, which allowed a 4th stop
-  // — 12 sells here instead of 9.)
+  // stop-straggler quirk, so the count is exact. The first recovery (+1.5%/candle
+  // x40) lets the bot re-enter (the true-stop keeps re-entry working after the
+  // one stop — the one-shot failure was sitting in cash and forfeiting every
+  // recovery). With MAX_STOPS=1 the later cycles must produce no more sells:
+  // the stop is disarmed (stopsLeft = 0) and the position rides through.
+  // Expected: exactly 3 sells (1 stop x 3 assets), buys after the stop (re-entry),
+  // and no sells after those re-entry buys.
   const base = 1000000000000;
   const price = (i) => {
     if (i < 10) return base;
@@ -226,10 +239,14 @@ test('stop budget is exact: at most MAX_STOPS stops, then stays in BTC', async (
   assert.equal(code, 0);
   const dec = out.map((l, idx) => ({ idx, d: JSON.parse(l) })).filter((x) => x.d.action !== 'hold');
   const sells = dec.filter((x) => x.d.action === 'sell');
-  assert.equal(sells.length, 9, `expected exactly 9 sells (3 stops x 3 assets), got ${sells.length}: ${JSON.stringify(dec)}`);
+  assert.equal(sells.length, 3, `expected exactly 3 sells (1 stop x 3 assets), got ${sells.length}: ${JSON.stringify(dec)}`);
+  const buys = dec.filter((x) => x.d.action === 'buy');
   const lastSell = sells[sells.length - 1].idx;
-  assert.ok(out.slice(lastSell + 1).every((l) => JSON.parse(l).action === 'hold'),
-    'expected no buys after the final stop (budget spent)');
+  const buysAfterStop = buys.filter((x) => x.idx > lastSell);
+  assert.ok(buysAfterStop.length > 0, 'expected re-entry buys after the one stop (true-stop, not one-shot)');
+  const lastBuy = buysAfterStop[buysAfterStop.length - 1].idx;
+  assert.ok(out.slice(lastBuy + 1).every((l) => JSON.parse(l).action !== 'sell'),
+    'expected no sells after the re-entry buys (stop disarmed)');
 });
 
 test('buy sized to free balance: third buy never exceeds available BTC', async () => {

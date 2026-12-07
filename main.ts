@@ -9,13 +9,18 @@
 //     fresh regime in the holdout suite.) Size 33% of total holdings per asset,
 //     capped by the free BTC balance, so the three assets together hold at most
 //     ~99% of holdings and the bot is invested while the medium-term drift is up.
-//   * Portfolio equity stop: if total holdings fall 3% below their running peak, sell
-//     every held asset on that step (whole positions), re-arm the peak at the new level,
-//     then wait 24 steps (6h) and only re-enter an asset on a confirmed recovery —
-//     close above its 48-candle average AND 24-candle return above +0.2%. The 24-candle
-//     window (v2: was 48 candles at +0.5%) catches V-shaped recoveries while the
-//     48-candle average still filters dead-cat bounces. At most three stops
-//     per run; after the third the bot stays in BTC.
+//   * Portfolio equity stop (v4, true-stop): if total holdings fall 3% below their
+//     running peak, sell every held asset on that step (whole positions), re-arm the
+//     peak at the new level, then wait 24 steps (6h) and only re-enter an asset on a
+//     confirmed recovery — close above its 48-candle average AND 24-candle return
+//     above +0.2%. The 24-candle window (v2: was 48 candles at +0.5%) catches
+//     V-shaped recoveries while the 48-candle average still filters dead-cat bounces.
+//     The stop fires AT MOST ONCE per run (stopsLeft = 1, decoupled from re-entry):
+//     after the one stop the bot re-enters on recovery and then rides through any
+//     later drawdown with no further stop. The single stop captures the tail
+//     insurance (late / grind scenarios) while the ride-through keeps the chop36
+//     recovery that a 3-stop budget churns away (validated: holdout 1.0038, suite
+//     0.9974, practice 1.0615 — see STRATEGY.md v4 section).
 //   * No new entries in the final steps (an order decided on the last step never fills).
 //
 // Everything is exact integer arithmetic (BigInt, pBTC). No floats touch a price:
@@ -48,7 +53,7 @@ const RE_SMA_N = 48; // re-entry: close above the 48-candle average ...
 const RE_K = 24; // ... and the 24-candle return above +0.2% (v2: was 48 / +0.5%)
 const RE_RET_NUM = 2n;
 const RE_RET_DEN = 1000n;
-const MAX_STOPS = 3; // at most three stops per run (see the cap note below)
+const MAX_STOPS = 1; // the stop fires at most once per run (true-stop, see below)
 const ENTRY_CUTOFF_STEP = 282; // no new entries once the step index reaches this
 const MIN_TRADE_PCT = 20;
 
@@ -71,7 +76,7 @@ let reserved = 0n; // spend of buy orders decided but not yet filled/rejected
 let peakE = 0n; // running peak of total holdings since the last stop
 let peakSet = false;
 let stopped = false; // an equity stop has fired at least once
-let nStops = 0;
+let stopsLeft = MAX_STOPS; // stop-armed flag, decoupled from re-entry (see below)
 let stopT = -1; // t of the step on which the stop triggered (-1: none armed)
 let cooldownUntilT = -1; // no re-entry before this t
 let t0 = -1; // t of the first line seen
@@ -193,11 +198,17 @@ function decide(line) {
   }
 
   // --- portfolio equity stop: sell every held asset on the trigger step ---
-  if (a.held && (E * STOP_DEN < peakE * STOP_NUM || t === stopT)) {
+  // True-stop (v4): the stop-armed flag (stopsLeft) gates ONLY the initial trigger.
+  // The t === stopT continuation is ungated, so the other held assets still sell as
+  // part of the same stop event. Once the one stop is spent, re-entry still works
+  // (the re-entry branch has no stop-budget gate) and later drawdowns are ridden
+  // through. The old MAX_STOPS gate sat in the re-entry branch and capped re-entries,
+  // not stops — it made the bot permanently flat after the budget was spent.
+  if (a.held && ((stopsLeft > 0 && E * STOP_DEN < peakE * STOP_NUM) || t === stopT)) {
     if (t !== stopT) {
       stopT = t;
       stopped = true;
-      nStops += 1;
+      stopsLeft -= 1;
       cooldownUntilT = t + COOLDOWN_STEPS * STEP_MS;
     }
     // The sell quantity is fixed now, from E and the latest close, exactly as the
@@ -216,11 +227,12 @@ function decide(line) {
   if (a.closes.length <= WARMUP) return HOLD;
 
   if (stopped) {
-    // Re-entry after a stop: only after the cooldown, only on a confirmed recovery,
-    // and only while the stop budget lasts. NOTE: this must be >=, not >: with >,
-    // a bot with nStops == MAX_STOPS would re-enter once more and fire a
-    // (MAX_STOPS+1)th stop. The cap is exact: no re-entry once MAX_STOPS stops fired.
-    if (nStops >= MAX_STOPS) return HOLD;
+    // Re-entry after a stop: only after the cooldown, only on a confirmed recovery.
+    // There is deliberately NO stop-budget gate here: the stop-armed flag (stopsLeft)
+    // already disarms the stop itself, and re-entry must keep working after the one
+    // stop — otherwise the bot would sit in cash and forfeit every recovery (the
+    // one-shot failure: updip -0.1609, flash10 -0.0792). The stop can never re-fire
+    // because stopsLeft is 0, not because re-entry is blocked.
     if (t < cooldownUntilT) return HOLD;
     if (a.closes.length <= Math.max(RE_SMA_N, RE_K)) return HOLD;
     const c48 = a.closes[a.closes.length - RE_K - 1];
